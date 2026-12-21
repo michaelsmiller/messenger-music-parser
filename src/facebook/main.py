@@ -12,6 +12,7 @@ from enum import StrEnum, auto, IntEnum
 from argparse import ArgumentParser
 from pathlib import Path
 import sys
+import time
 
 class Reaction(IntEnum):
     LAUGH = 0
@@ -101,20 +102,36 @@ def main(messenger_filepath: Optional[str], ignore_cache: bool = False):
 
     # Extract the titles from the links
 
+    # YouTube rate-limits guest sessions to ~300 videos/hour (~1000 webpage/player requests/hour)
+    # and blocks the session for up to an hour when that is exceeded. See
+    # https://github.com/yt-dlp/yt-dlp/wiki/Extractors#this-content-isnt-available-try-again-later
+    # yt-dlp's `-t sleep` preset only sleeps before downloads, and we never download, so we pace the
+    # videos ourselves. One every 18 seconds is 200 videos/hour, a third under the limit.
+    SECONDS_BETWEEN_VIDEOS = 15.0
     youtube_options = {
         "dump_single_json": True,
         "simulate": True,
         "logger": logger,
+        # Matches `-t sleep`: spaces out the several requests yt-dlp makes for each video
+        "sleep_interval_requests": 0.75,
     }
+    next_video_time = 0.0
     with YoutubeDL(youtube_options) as youtube:
         for i, recommendation in enumerate(recommendations):
             if recommendation.title is not None:
                 logger.debug(f"Skipping {recommendation.title}")
                 continue
+            time.sleep(max(0.0, next_video_time - time.monotonic()))
+            next_video_time = time.monotonic() + SECONDS_BETWEEN_VIDEOS
             logger.info(f"Getting link info: {recommendation.url}")
             try:
                 youtube_info = youtube.extract_info(recommendation.url, download=False, process=False)
             except (ExtractorError, DownloadError) as e:
+                # YouTube's own rate-limit message, which yt-dlp passes through
+                if "try again later" in str(e):
+                    logger.error("YouTube has rate-limited this session for up to an hour. "
+                                 "Stopping; rerun later to resume from the cache.")
+                    break
                 logger.warning(f"{e.__class__.__name__}: Could not extract {recommendation.url}")
                 continue
             recommendation.title = youtube_info["title"]
@@ -192,7 +209,7 @@ def parse_message(message: dict[str, Any]) -> Recommendation:
     return recommendation
 
 
-def main():
+def cli():
     parser = ArgumentParser()
     parser.add_argument("--ignore-cache", default=False, action="store_true", help="Ignore existing cache file")
     parser.add_argument("--verbose", '-v', default=False, action="store_true")
@@ -207,4 +224,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    cli()
