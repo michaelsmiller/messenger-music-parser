@@ -1,6 +1,5 @@
 #!/usr/bin/env python
 
-from __future__ import unicode_literals
 import json
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import ExtractorError, DownloadError
@@ -193,7 +192,7 @@ def parse_message(message: dict[str, Any]) -> Recommendation:
     return recommendation
 
 
-if __name__ == "__main__":
+def main():
     parser = ArgumentParser()
     parser.add_argument("--ignore-cache", default=False, action="store_true", help="Ignore existing cache file")
     parser.add_argument("--verbose", '-v', default=False, action="store_true")
@@ -205,3 +204,7 @@ if __name__ == "__main__":
     logger.add(sys.stderr, format="<b><cyan>{time:YYYY-MM-DD HH:mm:ss!UTC}</cyan> <white>{level: <8}</> {message}</b>", level=log_level)
 
     main(args.filepath, ignore_cache=args.ignore_cache)
+
+
+if __name__ == "__main__":
+    main()
