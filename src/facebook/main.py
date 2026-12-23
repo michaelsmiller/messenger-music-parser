@@ -13,6 +13,8 @@ from argparse import ArgumentParser
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
+from datetime import timedelta
 
 class Reaction(IntEnum):
     LAUGH = 0
@@ -44,6 +46,8 @@ class Recommendation:
     # Added after instantiation
     reactions: dict[str, Reaction] = dataclass_field(default_factory=dict)
     title: Optional[str] = None
+    # Why the title couldn't be found, if it couldn't
+    reason: Optional[str] = None
 
 LINK_REGEXES = (
     re.compile(R'((https?://)?(www\.)?youtube.com/(watch\?&?(\w+=\S+)*v=)?(?P<id>[\w-]{11})\S*)'),
@@ -73,30 +77,42 @@ def write_recommendations(recommendations: list[Recommendation], path: Path):
 def main(messenger_filepath: Optional[str], ignore_cache: bool = False):
     CACHE_FILEPATH = Path("cache/processed.json")
     recommendations: list[Recommendation] = []
-    if not ignore_cache:
+    if ignore_cache:
+        logger.info(f"Ignoring the cache: every link will be queried, and {CACHE_FILEPATH} will be overwritten")
+    else:
         logger.debug(f"Reading in from cache at {CACHE_FILEPATH}")
         recommendations = read_recommendations(CACHE_FILEPATH)
+        n_titled = sum(r.title is not None for r in recommendations)
+        logger.info(f"Loaded {len(recommendations)} links from the cache "
+                    f"({n_titled} with titles, {len(recommendations) - n_titled} without)")
 
+    # Collect the cached links' keys first, so the messenger file only adds links that aren't cached
     unique_keys = set()
+    for r in recommendations:
+        key = r.video_id or r.playlist_id
+        assert key is not None
+        unique_keys.add(key)
+
     if messenger_filepath is not None:
         with open(messenger_filepath) as f:
             s = f.read()
         data = json.loads(s)
         messages = data["messages"]
+        n_known = 0
+        n_new = 0
         for message in messages:
             r = parse_message(message)
             if r is None:
                 continue
             key = r.video_id or r.playlist_id
             if key in unique_keys:
+                n_known += 1
                 continue
             unique_keys.add(key)
             recommendations.append(r)
-
-    for r in recommendations:
-        key = r.video_id or r.playlist_id
-        assert key is not None
-        unique_keys.add(key)
+            n_new += 1
+        logger.info(f"Added {n_new} new links from {messenger_filepath}, "
+                    f"skipping {n_known} already in the cache or repeated in the chat")
 
     recommendations = sorted(recommendations, key=lambda r: r.timestamp)
 
@@ -106,15 +122,31 @@ def main(messenger_filepath: Optional[str], ignore_cache: bool = False):
     # and blocks the session for up to an hour when that is exceeded. See
     # https://github.com/yt-dlp/yt-dlp/wiki/Extractors#this-content-isnt-available-try-again-later
     # yt-dlp's `-t sleep` preset only sleeps before downloads, and we never download, so we pace the
-    # videos ourselves. One every 18 seconds is 200 videos/hour, a third under the limit.
+    # videos ourselves. One every 15 seconds is 240 videos/hour, a fifth under the limit.
     SECONDS_BETWEEN_VIDEOS = 15.0
+
+    # With `ignore_no_formats_error`, yt-dlp reports why a video can't be played (private, removed,
+    # region-blocked, rate-limited, ...) as a warning instead of raising, and still returns whatever
+    # metadata it found. That gets titles for videos that exist but can't be played here, but it
+    # means the reason only shows up in the warnings, so collect them for each video.
+    video_warnings: list[str] = []
+    def warning(message: str):
+        video_warnings.append(message)
+        logger.warning(message)
+
     youtube_options = {
         "dump_single_json": True,
         "simulate": True,
-        "logger": logger,
+        "logger": SimpleNamespace(debug=logger.debug, info=logger.info, warning=warning, error=logger.error),
         # Matches `-t sleep`: spaces out the several requests yt-dlp makes for each video
         "sleep_interval_requests": 0.75,
+        "ignore_no_formats_error": True,
     }
+    n_untitled = sum(r.title is None for r in recommendations)
+    logger.info(f"Querying YouTube for the {n_untitled} links without titles, skipping the "
+                f"{len(recommendations) - n_untitled} that have them. At {SECONDS_BETWEEN_VIDEOS:g} seconds "
+                f"per link, this takes about {timedelta(seconds=round(n_untitled * SECONDS_BETWEEN_VIDEOS))} (h:mm:ss)")
+    n_queried = 0
     next_video_time = 0.0
     with YoutubeDL(youtube_options) as youtube:
         for i, recommendation in enumerate(recommendations):
@@ -123,18 +155,27 @@ def main(messenger_filepath: Optional[str], ignore_cache: bool = False):
                 continue
             time.sleep(max(0.0, next_video_time - time.monotonic()))
             next_video_time = time.monotonic() + SECONDS_BETWEEN_VIDEOS
-            logger.info(f"Getting link info: {recommendation.url}")
+            n_queried += 1
+            logger.info(f"[{n_queried}/{n_untitled}] Getting link info: {recommendation.url}")
+            video_warnings.clear()
             try:
                 youtube_info = youtube.extract_info(recommendation.url, download=False, process=False)
+                title = youtube_info.get("title")
+                reason = None if title else ("\n".join(video_warnings) or "yt-dlp found no title")
             except (ExtractorError, DownloadError) as e:
-                # YouTube's own rate-limit message, which yt-dlp passes through
-                if "try again later" in str(e):
-                    logger.error("YouTube has rate-limited this session for up to an hour. "
-                                 "Stopping; rerun later to resume from the cache.")
-                    break
-                logger.warning(f"{e.__class__.__name__}: Could not extract {recommendation.url}")
-                continue
-            recommendation.title = youtube_info["title"]
+                title = None
+                reason = str(e)
+
+            # YouTube's own rate-limit message, which yt-dlp passes through. Don't record it as the
+            # reason, since it says nothing about the video.
+            if reason is not None and "try again later" in reason:
+                logger.error("YouTube has rate-limited this session for up to an hour. "
+                             "Stopping; rerun later to resume from the cache.")
+                break
+            if title is None:
+                logger.warning(f"Could not get title for {recommendation.url}")
+            recommendation.title = title
+            recommendation.reason = reason
 
             if i > 0 and i % 100 == 0:
                 write_recommendations(recommendations, CACHE_FILEPATH)
