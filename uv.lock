@@ -168,12 +168,14 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "loguru" },
+    { name = "requests" },
     { name = "yt-dlp", extra = ["default", "deno"] },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "loguru", specifier = ">=0.8.0" },
+    { name = "requests", specifier = ">=2.34.2" },
     { name = "yt-dlp", extras = ["default", "deno"], specifier = ">=2026.12.12" },
 ]
 

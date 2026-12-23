@@ -15,6 +15,9 @@ import sys
 import time
 from types import SimpleNamespace
 from datetime import timedelta
+from collections.abc import Callable
+import html
+import requests
 
 class Reaction(IntEnum):
     LAUGH = 0
@@ -32,6 +35,12 @@ EMOJI_TO_REACTION = {
     b'\xf0\x9f\x98\xa0': Reaction.ANGRY,
 }
 
+class TitleSource(StrEnum):
+    YOUTUBE = auto()
+    # Archives, found through findyoutubevideo
+    FILMOT = auto()
+    WAYBACK_MACHINE = auto()
+
 @dataclass(kw_only=True)
 class Recommendation:
     sender: str
@@ -46,13 +55,84 @@ class Recommendation:
     # Added after instantiation
     reactions: dict[str, Reaction] = dataclass_field(default_factory=dict)
     title: Optional[str] = None
-    # Why the title couldn't be found, if it couldn't
+    title_source: Optional[TitleSource] = None
+    # Why YouTube couldn't give the title, if it couldn't
     reason: Optional[str] = None
+
+    def __post_init__(self):
+        if not self.title:
+            # Older versions cached failed lookups as an empty title instead of None
+            self.title = None
+            self.title_source = None
+        elif self.title_source is None:
+            # Titles cached before `title_source` existed all came from YouTube, since there were no
+            # fallbacks then
+            self.title_source = TitleSource.YOUTUBE
+        else:
+            # The cache stores the enum as its string value
+            self.title_source = TitleSource(self.title_source)
 
 LINK_REGEXES = (
     re.compile(R'((https?://)?(www\.)?youtube.com/(watch\?&?(\w+=\S+)*v=)?(?P<id>[\w-]{11})\S*)'),
     re.compile(R'((https?://)?(www\.)?youtu.be/(?P<id>[\w-]{11})\S*)'),
     re.compile(R'((https?://)?(www\.)?youtube.com/(playlist\?(\w+=\S+)*list=)?(?P<playlist_id>[\w-]{34})\S*)'),
+)
+
+class Throttle:
+    """Makes `wait` return at most once every `interval` seconds"""
+    def __init__(self, interval: float):
+        self.interval = interval
+        self.next_time = 0.0
+
+    def wait(self):
+        time.sleep(max(0.0, self.next_time - time.monotonic()))
+        self.next_time = time.monotonic() + self.interval
+
+def fetch(url: str) -> requests.Response:
+    response = requests.get(url, headers={"User-Agent": "music-parser/0.1"}, timeout=120)
+    response.raise_for_status()
+    return response
+
+def title_from_findyoutubevideo(video_id: str) -> Optional[tuple[str, TitleSource]]:
+    """
+    Looks the video up on https://findyoutubevideo.thetechrobo.ca, which checks about a dozen
+    archives at once. Its API only returns links to what it found, but `includeRaw` adds each
+    archive's raw response, and Filmot's includes the title. Failing that, reads the title from the
+    Wayback Machine snapshot of the watch page, if it found one.
+    """
+    response = fetch(f"https://findyoutubevideo.thetechrobo.ca/api/v5/{video_id}?includeRaw=true").json()
+    services = {service["classname"]: service for service in response["keys"]}
+
+    filmot = services.get("Filmot")
+    if filmot and filmot["archived"]:
+        for video in filmot.get("rawraw") or []:
+            if video.get("title"):
+                return video["title"], TitleSource.FILMOT
+
+    wayback = services.get("WaybackMachine")
+    if wayback and wayback["archived"]:
+        for link in wayback["available"]:
+            # `id_` requests the page as it was archived, without the Wayback Machine's banner and rewriting
+            url = re.sub(r"^(https://web\.archive\.org/web/\d+)/", r"\1id_/", link["url"])
+            # YouTube pages are UTF-8, but `.text` would guess Latin-1 if the archived headers don't say
+            page = fetch(url).content.decode("utf-8", errors="replace")
+            # Snapshots taken after the video went down have an empty title
+            if m := re.search(r'<meta name="title" content="([^"]+)"', page):
+                return html.unescape(m[1]), TitleSource.WAYBACK_MACHINE
+    return None
+
+@dataclass
+class Fallback:
+    name: str
+    # Takes a video ID and returns its title and where it came from, or None if it found no title
+    get_title: Callable[[str], Optional[tuple[str, TitleSource]]]
+    throttle: Throttle
+
+# Tried in order when YouTube gives no title for a video
+FALLBACKS = (
+    # findyoutubevideo publishes no rate limit (its docs only say to get in touch if you hit one),
+    # so stay at 300 requests/hour
+    Fallback("findyoutubevideo", title_from_findyoutubevideo, Throttle(12.0)),
 )
 
 def read_recommendations(path: Path) -> list[Recommendation]:
@@ -145,22 +225,24 @@ def main(messenger_filepath: Optional[str], ignore_cache: bool = False):
     n_untitled = sum(r.title is None for r in recommendations)
     logger.info(f"Querying YouTube for the {n_untitled} links without titles, skipping the "
                 f"{len(recommendations) - n_untitled} that have them. At {SECONDS_BETWEEN_VIDEOS:g} seconds "
-                f"per link, this takes about {timedelta(seconds=round(n_untitled * SECONDS_BETWEEN_VIDEOS))} (h:mm:ss)")
+                f"per link, this takes about {timedelta(seconds=round(n_untitled * SECONDS_BETWEEN_VIDEOS))} (h:mm:ss), "
+                f"plus time for fallbacks on links YouTube can't give a title for")
     n_queried = 0
-    next_video_time = 0.0
+    youtube_throttle = Throttle(SECONDS_BETWEEN_VIDEOS)
     with YoutubeDL(youtube_options) as youtube:
         for i, recommendation in enumerate(recommendations):
             if recommendation.title is not None:
                 logger.debug(f"Skipping {recommendation.title}")
                 continue
-            time.sleep(max(0.0, next_video_time - time.monotonic()))
-            next_video_time = time.monotonic() + SECONDS_BETWEEN_VIDEOS
+            youtube_throttle.wait()
             n_queried += 1
             logger.info(f"[{n_queried}/{n_untitled}] Getting link info: {recommendation.url}")
             video_warnings.clear()
             try:
                 youtube_info = youtube.extract_info(recommendation.url, download=False, process=False)
-                title = youtube_info.get("title")
+                # For unavailable videos, yt-dlp falls back to the watch page's `<meta name="title">`,
+                # which is empty, so treat an empty title as no title
+                title = youtube_info.get("title") or None
                 reason = None if title else ("\n".join(video_warnings) or "yt-dlp found no title")
             except (ExtractorError, DownloadError) as e:
                 title = None
@@ -172,9 +254,26 @@ def main(messenger_filepath: Optional[str], ignore_cache: bool = False):
                 logger.error("YouTube has rate-limited this session for up to an hour. "
                              "Stopping; rerun later to resume from the cache.")
                 break
+
+            title_source = TitleSource.YOUTUBE if title else None
+            # The fallbacks look videos up by ID, so they can't help with playlists
+            if title is None and recommendation.video_id is not None:
+                for fallback in FALLBACKS:
+                    logger.info(f"YouTube gave no title; trying {fallback.name}")
+                    fallback.throttle.wait()
+                    try:
+                        result = fallback.get_title(recommendation.video_id)
+                    except Exception as e:
+                        logger.warning(f"{fallback.name} failed: {e!r}")
+                        continue
+                    if result is not None:
+                        title, title_source = result
+                        logger.info(f"Found title via {fallback.name} ({title_source}): {title}")
+                        break
             if title is None:
                 logger.warning(f"Could not get title for {recommendation.url}")
             recommendation.title = title
+            recommendation.title_source = title_source
             recommendation.reason = reason
 
             if i > 0 and i % 100 == 0:
