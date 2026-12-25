@@ -17,6 +17,20 @@ from facebook.common import CACHE_FILEPATH, Reaction, Recommendation, read_recom
 
 OUTPUT_DIRECTORY = Path("output")
 
+def write_csv(path: Path, header: list[str], rows: list[list[Any]]):
+    """Writes the CSV, unless there are no rows, in which case there's no file at all"""
+    if not rows:
+        # Remove any file left from an earlier run, which would now be out of date
+        path.unlink(missing_ok=True)
+        logger.info(f"No rows, so not writing {path}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        writer.writerows(rows)
+    logger.info(f"Wrote {len(rows)} rows to {path}")
+
 def write_csv_per_person(recommendations: list[Recommendation], directory_name: str, header: list[str],
                          rows_for: Callable[[str], list[list[Any]]]):
     """
@@ -24,22 +38,10 @@ def write_csv_per_person(recommendations: list[Recommendation], directory_name: 
     `output/<directory_name>/<their_name>.csv` with `header` and the rows `rows_for(person)` returns.
     People with no rows get no file.
     """
-    directory = OUTPUT_DIRECTORY / directory_name
-    directory.mkdir(parents=True, exist_ok=True)
     people = {r.sender for r in recommendations} | {actor for r in recommendations for actor in r.reactions}
     for person in sorted(people):
-        rows = rows_for(person)
-        path = directory / f"{re.sub(r'\W+', '_', person.lower()).strip('_')}.csv"
-        if not rows:
-            # Remove any file left from an earlier run, which would now be out of date
-            path.unlink(missing_ok=True)
-            logger.info(f"No rows for {person}, so not writing {path}")
-            continue
-        with path.open("w", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(header)
-            writer.writerows(rows)
-        logger.info(f"Wrote {len(rows)} rows for {person} to {path}")
+        filename = f"{re.sub(r'\W+', '_', person.lower()).strip('_')}.csv"
+        write_csv(OUTPUT_DIRECTORY / directory_name / filename, header, rows_for(person))
 
 def format_date(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp / 1000).date().isoformat()
@@ -53,15 +55,17 @@ def cli():
     parser.add_argument("--reactions", default=False, action="store_true",
                         help="For each person, list the songs they reacted to with a laugh, thumbs up, or heart, "
                              "by reaction and then newest first")
+    parser.add_argument("--playlist", default=False, action="store_true",
+                        help="List every song with a title in output/summary.csv, oldest first")
     parser.add_argument("--package", default=False, action="store_true",
                         help="Without reading the cache, gather each person's CSVs from the other directories in "
                              "output into output/packaged/<their_name>/, replacing what was there")
     parser.add_argument("--verbose", '-v', default=False, action="store_true")
     args = parser.parse_args()
 
-    uses_cache = args.unlistened or args.reactions
+    uses_cache = args.unlistened or args.reactions or args.playlist
     if not (uses_cache or args.package):
-        parser.error("Nothing to write: pass any of --unlistened, --reactions, and --package")
+        parser.error("Nothing to write: pass any of --unlistened, --reactions, --playlist, and --package")
     if uses_cache and not args.cache.is_file():
         parser.error(f"No cache file at {args.cache}. Run `parse` to make one, or pass --cache")
     setup_logging(args.verbose)
@@ -85,6 +89,11 @@ def cli():
                     for r in reacted]
         write_csv_per_person(recommendations, "reactions", ["Title", "Link", "Sender", "Date", "Reaction"],
                              reactions_for)
+
+    if args.playlist:
+        write_csv(OUTPUT_DIRECTORY / "summary.csv", ["Title", "Link", "Sender", "Date"],
+                  [[r.title, r.url, r.sender, format_date(r.timestamp)]
+                   for r in sorted(recommendations, key=lambda r: r.timestamp) if r.title is not None])
 
     # Runs after the other modes, so it packages what they just wrote
     if args.package:

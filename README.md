@@ -22,6 +22,7 @@ The best way to run this repository is with [`uv`](https://docs.astral.sh/uv/).
      titles that they haven't reacted to (excluding their own), newest first.
    * `--reactions`: for each person, `output/reactions/<their_name>.csv` lists the songs they
      reacted to with a heart, thumbs up, or laugh, sorted by reaction and then newest first.
+   * `--playlist`: `output/summary.csv` lists every song with a title, oldest first.
    * `--package`: without reading the cache, gathers each person's CSVs from the other
      directories in `output` into `output/packaged/<their_name>/`, e.g.
      `output/unlistened/aya_jishi.csv` becomes `output/packaged/aya_jishi/unlistened.csv`.
