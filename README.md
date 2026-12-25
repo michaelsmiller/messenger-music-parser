@@ -13,7 +13,12 @@ The best way to run this repository is with [`uv`](https://docs.astral.sh/uv/).
 2. Enter the root directory of the project and run `uv sync`. This installs Python 3.15
    (if needed) and all dependencies, including the `deno` JavaScript runtime that `yt-dlp`
    needs for YouTube.
-3. Run `uv run main` in the root directory to run the project.
+3. Run `uv run parse path/to/messenger.json` in the root directory. This finds the YouTube links
+   in the chat, looks up their titles, and keeps everything in `cache/processed.json`. Rerunning it
+   only looks up links that don't have a title yet.
+4. Run `uv run analyze` with flags for the CSVs you want, which are written into `output`:
+   * `--unlistened`: for each person, `output/unlistened/<their_name>.csv` lists the songs with
+     titles that they haven't reacted to (excluding their own), newest first.
 
 The `ffmpeg` binary is not needed, because this project only fetches video metadata. `yt-dlp`
 needs `ffmpeg` only to download or post-process media. If you extend the project to do that,

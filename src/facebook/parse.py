@@ -1,17 +1,15 @@
 #!/usr/bin/env python
 
+"""Finds the YouTube links in a Messenger chat and looks up their titles, keeping them in the cache"""
+
 import json
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import ExtractorError, DownloadError
 from loguru import logger
 from argparse import ArgumentParser
 from typing import Any, Optional
-from dataclasses import dataclass, field as dataclass_field, asdict
+from dataclasses import dataclass
 import re
-from enum import StrEnum, auto, IntEnum
-from argparse import ArgumentParser
-from pathlib import Path
-import sys
 import time
 from types import SimpleNamespace
 from datetime import timedelta
@@ -19,12 +17,8 @@ from collections.abc import Callable
 import html
 import requests
 
-class Reaction(IntEnum):
-    LAUGH = 0
-    UPTHUMB = 1
-    HEART = 2
-    DOWNTHUMB = -1
-    ANGRY = -2
+from facebook.common import (CACHE_FILEPATH, Reaction, Recommendation, TitleSource, read_recommendations,
+                             setup_logging, write_recommendations)
 
 EMOJI_TO_REACTION = {
     b'\xe2\x9d\xa4'    : Reaction.HEART, # Heart
@@ -34,43 +28,6 @@ EMOJI_TO_REACTION = {
     b'\xf0\x9f\x91\x8e': Reaction.DOWNTHUMB,
     b'\xf0\x9f\x98\xa0': Reaction.ANGRY,
 }
-
-class TitleSource(StrEnum):
-    YOUTUBE = auto()
-    # Archives, found through findyoutubevideo
-    FILMOT = auto()
-    WAYBACK_MACHINE = auto()
-
-@dataclass(kw_only=True)
-class Recommendation:
-    sender: str
-    timestamp: int
-    message: str
-
-    original_url: str
-    url: str
-    video_id: Optional[str]
-    playlist_id: Optional[str]
-
-    # Added after instantiation
-    reactions: dict[str, Reaction] = dataclass_field(default_factory=dict)
-    title: Optional[str] = None
-    title_source: Optional[TitleSource] = None
-    # Why YouTube couldn't give the title, if it couldn't
-    reason: Optional[str] = None
-
-    def __post_init__(self):
-        if not self.title:
-            # Older versions cached failed lookups as an empty title instead of None
-            self.title = None
-            self.title_source = None
-        elif self.title_source is None:
-            # Titles cached before `title_source` existed all came from YouTube, since there were no
-            # fallbacks then
-            self.title_source = TitleSource.YOUTUBE
-        else:
-            # The cache stores the enum as its string value
-            self.title_source = TitleSource(self.title_source)
 
 LINK_REGEXES = (
     re.compile(R'((https?://)?(www\.)?youtube.com/(watch\?&?(\w+=\S+)*v=)?(?P<id>[\w-]{11})\S*)'),
@@ -135,30 +92,12 @@ FALLBACKS = (
     Fallback("findyoutubevideo", title_from_findyoutubevideo, Throttle(12.0)),
 )
 
-def read_recommendations(path: Path) -> list[Recommendation]:
-    if not path.exists():
-        logger.warning(f"Attempted to parse nonexistent file {path}. Skipping...")
-        return []
-
-    with path.open() as f:
-        s = f.read()
-    data = json.loads(s)
-    logger.debug(f"Reading {len(data)} recommendations from file {path}")
-    assert isinstance(data, list)
-    recommendations = [Recommendation(**params) for params in data]
-    return recommendations
-
-def write_recommendations(recommendations: list[Recommendation], path: Path):
-    recommendations_string = json.dumps([asdict(rec) for rec in recommendations], indent=2)
-    logger.debug(f"Writing {len(recommendations)} recommendations to file {path}")
-    with path.open('w') as f:
-        f.write(recommendations_string)
-
 def main(messenger_filepath: Optional[str], ignore_cache: bool = False):
-    CACHE_FILEPATH = Path("cache/processed.json")
     recommendations: list[Recommendation] = []
     if ignore_cache:
         logger.info(f"Ignoring the cache: every link will be queried, and {CACHE_FILEPATH} will be overwritten")
+    elif not CACHE_FILEPATH.exists():
+        logger.info(f"No cache at {CACHE_FILEPATH} yet, so every link will be queried")
     else:
         logger.debug(f"Reading in from cache at {CACHE_FILEPATH}")
         recommendations = read_recommendations(CACHE_FILEPATH)
@@ -166,35 +105,34 @@ def main(messenger_filepath: Optional[str], ignore_cache: bool = False):
         logger.info(f"Loaded {len(recommendations)} links from the cache "
                     f"({n_titled} with titles, {len(recommendations) - n_titled} without)")
 
-    # Collect the cached links' keys first, so the messenger file only adds links that aren't cached
-    unique_keys = set()
-    for r in recommendations:
-        key = r.video_id or r.playlist_id
-        assert key is not None
-        unique_keys.add(key)
-
     if messenger_filepath is not None:
         with open(messenger_filepath) as f:
             s = f.read()
         data = json.loads(s)
         messages = data["messages"]
-        n_known = 0
-        n_new = 0
+        n_found = 0
         for message in messages:
             r = parse_message(message)
             if r is None:
                 continue
-            key = r.video_id or r.playlist_id
-            if key in unique_keys:
-                n_known += 1
-                continue
-            unique_keys.add(key)
             recommendations.append(r)
-            n_new += 1
-        logger.info(f"Added {n_new} new links from {messenger_filepath}, "
-                    f"skipping {n_known} already in the cache or repeated in the chat")
+            n_found += 1
+        logger.info(f"Found {n_found} links in {messenger_filepath}")
 
-    recommendations = sorted(recommendations, key=lambda r: r.timestamp)
+    # Merge each repeated link into its earliest message, adding the reactions from the later ones.
+    # This happens before any querying or cache writes. Cached links come before the messenger
+    # file's, and the sort is stable, so when a message is both in the cache and in the messenger
+    # file, the cached copy is the one kept, along with its title.
+    merged: dict[str, Recommendation] = {}
+    for r in sorted(recommendations, key=lambda r: r.timestamp):
+        if r.key in merged:
+            merged[r.key].reactions.update(r.reactions)
+        else:
+            merged[r.key] = r
+    if len(merged) < len(recommendations):
+        logger.info(f"Merged {len(recommendations) - len(merged)} repeated links into their earliest message")
+    # Still sorted by timestamp, since dicts keep insertion order
+    recommendations = list(merged.values())
 
     # Extract the titles from the links
 
@@ -356,10 +294,7 @@ def cli():
     parser.add_argument("filepath", nargs="?", default=None, help="The filepath of the Messenger JSON")
     args = parser.parse_args()
 
-    log_level = "DEBUG" if args.verbose else "INFO"
-    logger.remove()
-    logger.add(sys.stderr, format="<b><cyan>{time:YYYY-MM-DD HH:mm:ss!UTC}</cyan> <white>{level: <8}</> {message}</b>", level=log_level)
-
+    setup_logging(args.verbose)
     main(args.filepath, ignore_cache=args.ignore_cache)
 
 

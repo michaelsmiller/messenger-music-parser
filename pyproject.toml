@@ -15,7 +15,8 @@ readme = "README.md"
 license = {text = "MIT"}
 
 [project.scripts]
-main = "facebook.main:cli"
+parse = "facebook.parse:cli"
+analyze = "facebook.analyze:cli"
 
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14"]

@@ -1,0 +1,58 @@
+#!/usr/bin/env python
+
+"""Writes CSVs into `output` about the recommendations in the cache that `parse` builds"""
+
+import csv
+import re
+from argparse import ArgumentParser
+from datetime import datetime
+from pathlib import Path
+
+from loguru import logger
+
+from facebook.common import CACHE_FILEPATH, Recommendation, read_recommendations, setup_logging
+
+OUTPUT_DIRECTORY = Path("output")
+
+def write_unlistened(recommendations: list[Recommendation]):
+    """
+    For each person in the chat, writes `output/unlistened/<their_name>.csv` with the titled songs
+    they haven't reacted to, newest first. Songs they sent themselves don't count as unlistened.
+    """
+    directory = OUTPUT_DIRECTORY / "unlistened"
+    directory.mkdir(parents=True, exist_ok=True)
+    titled = sorted((r for r in recommendations if r.title is not None), key=lambda r: r.timestamp, reverse=True)
+    names = {r.sender for r in recommendations} | {actor for r in recommendations for actor in r.reactions}
+    for name in sorted(names):
+        unlistened = [r for r in titled if r.sender != name and name not in r.reactions]
+        path = directory / f"{re.sub(r'\W+', '_', name.lower()).strip('_')}.csv"
+        with path.open("w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["title", "link", "sender", "original link", "date"])
+            for r in unlistened:
+                date = datetime.fromtimestamp(r.timestamp / 1000).date().isoformat()
+                writer.writerow([r.title, r.url, r.sender, r.original_url, date])
+        logger.info(f"Wrote {len(unlistened)} unlistened songs for {name} to {path}")
+
+def cli():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--cache", type=Path, default=CACHE_FILEPATH,
+                        help=f"The cache file that `parse` writes (default: {CACHE_FILEPATH})")
+    parser.add_argument("--unlistened", default=False, action="store_true",
+                        help="For each person, list the titled songs they haven't reacted to, newest first")
+    parser.add_argument("--verbose", '-v', default=False, action="store_true")
+    args = parser.parse_args()
+
+    if not args.unlistened:
+        parser.error("Nothing to write: pass --unlistened")
+    if not args.cache.is_file():
+        parser.error(f"No cache file at {args.cache}. Run `parse` to make one, or pass --cache")
+    setup_logging(args.verbose)
+
+    recommendations = read_recommendations(args.cache)
+    if args.unlistened:
+        write_unlistened(recommendations)
+
+
+if __name__ == "__main__":
+    cli()

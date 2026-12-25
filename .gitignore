@@ -163,5 +163,6 @@ cython_debug/
 
 data
 cache
+output
 notes.txt
 .python-version
