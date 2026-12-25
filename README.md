@@ -15,7 +15,8 @@ The best way to run this repository is with [`uv`](https://docs.astral.sh/uv/).
    needs for YouTube.
 3. Run `uv run parse path/to/messenger.json` in the root directory. This finds the YouTube links
    in the chat, looks up their titles, and keeps everything in `cache/processed.json`. Rerunning it
-   only looks up links that don't have a title yet.
+   only looks up links that don't have a title yet. Pass `--skip-titles` to update the links and
+   reactions without looking up any titles.
 4. Run `uv run analyze` with flags for the CSVs you want, which are written into `output`:
    * `--unlistened`: for each person, `output/unlistened/<their_name>.csv` lists the songs with
      titles that they haven't reacted to (excluding their own), newest first.

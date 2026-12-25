@@ -15,6 +15,9 @@ class Reaction(IntEnum):
     HEART = 2
     DOWNTHUMB = -1
     ANGRY = -2
+    # Any emoji not in `parse.EMOJI_TO_REACTION`. Its sentiment is unknown, so its value is far
+    # outside the scale above.
+    OTHER = 99
 
 class TitleSource(StrEnum):
     YOUTUBE = auto()

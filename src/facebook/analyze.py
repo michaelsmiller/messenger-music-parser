@@ -28,7 +28,7 @@ def write_unlistened(recommendations: list[Recommendation]):
         path = directory / f"{re.sub(r'\W+', '_', name.lower()).strip('_')}.csv"
         with path.open("w", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["title", "link", "sender", "original link", "date"])
+            writer.writerow(["Title", "Link", "Sender", "Original Link", "Date"])
             for r in unlistened:
                 date = datetime.fromtimestamp(r.timestamp / 1000).date().isoformat()
                 writer.writerow([r.title, r.url, r.sender, r.original_url, date])

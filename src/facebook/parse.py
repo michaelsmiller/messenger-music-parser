@@ -92,7 +92,7 @@ FALLBACKS = (
     Fallback("findyoutubevideo", title_from_findyoutubevideo, Throttle(12.0)),
 )
 
-def main(messenger_filepath: Optional[str], ignore_cache: bool = False):
+def main(messenger_filepath: Optional[str], ignore_cache: bool = False, skip_titles: bool = False):
     recommendations: list[Recommendation] = []
     if ignore_cache:
         logger.info(f"Ignoring the cache: every link will be queried, and {CACHE_FILEPATH} will be overwritten")
@@ -133,6 +133,13 @@ def main(messenger_filepath: Optional[str], ignore_cache: bool = False):
         logger.info(f"Merged {len(recommendations) - len(merged)} repeated links into their earliest message")
     # Still sorted by timestamp, since dicts keep insertion order
     recommendations = list(merged.values())
+
+    if skip_titles:
+        # Untitled links keep no title, so a later run without --skip-titles still searches for them
+        n_untitled = sum(r.title is None for r in recommendations)
+        logger.info(f"Skipping the title search, leaving {n_untitled} links without titles")
+        write_recommendations(recommendations, CACHE_FILEPATH)
+        return
 
     # Extract the titles from the links
 
@@ -276,13 +283,13 @@ def parse_message(message: dict[str, Any]) -> Recommendation:
 
     for reaction_data in message.get("reactions", []):
         actor = reaction_data["actor"]
-        emoji_bytes = reaction_data["reaction"].encode("latin1")
+        # Skin tones and the variation selector that asks for emoji style (U+FE0F, as in ❤️) don't
+        # change what a reaction means, so drop them before the lookup
+        emoji = re.sub("[️\U0001F3FB-\U0001F3FF]", "", decode(reaction_data["reaction"]))
 
-        reaction = EMOJI_TO_REACTION.get(emoji_bytes, None)
-        if reaction is None:
-            emoji_utf8 = emoji_bytes.decode("utf-8")
-            logger.debug(f"Ignoring {emoji_bytes} ({emoji_utf8})")
-            continue
+        reaction = EMOJI_TO_REACTION.get(emoji.encode("utf-8"), Reaction.OTHER)
+        if reaction is Reaction.OTHER:
+            logger.debug(f"Recording {emoji} as {Reaction.OTHER.name}")
         recommendation.reactions[actor] = reaction
     return recommendation
 
@@ -290,12 +297,14 @@ def parse_message(message: dict[str, Any]) -> Recommendation:
 def cli():
     parser = ArgumentParser()
     parser.add_argument("--ignore-cache", default=False, action="store_true", help="Ignore existing cache file")
+    parser.add_argument("--skip-titles", default=False, action="store_true",
+                        help="Don't search YouTube or the fallbacks for missing titles; just update the cache")
     parser.add_argument("--verbose", '-v', default=False, action="store_true")
     parser.add_argument("filepath", nargs="?", default=None, help="The filepath of the Messenger JSON")
     args = parser.parse_args()
 
     setup_logging(args.verbose)
-    main(args.filepath, ignore_cache=args.ignore_cache)
+    main(args.filepath, ignore_cache=args.ignore_cache, skip_titles=args.skip_titles)
 
 
 if __name__ == "__main__":
