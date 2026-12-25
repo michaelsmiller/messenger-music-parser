@@ -20,6 +20,13 @@ The best way to run this repository is with [`uv`](https://docs.astral.sh/uv/).
 4. Run `uv run analyze` with flags for the CSVs you want, which are written into `output`:
    * `--unlistened`: for each person, `output/unlistened/<their_name>.csv` lists the songs with
      titles that they haven't reacted to (excluding their own), newest first.
+   * `--reactions`: for each person, `output/reactions/<their_name>.csv` lists the songs they
+     reacted to with a heart, thumbs up, or laugh, sorted by reaction and then newest first.
+   * `--package`: without reading the cache, gathers each person's CSVs from the other
+     directories in `output` into `output/packaged/<their_name>/`, e.g.
+     `output/unlistened/aya_jishi.csv` becomes `output/packaged/aya_jishi/unlistened.csv`.
+     `output/packaged` is wiped first. Combined with other flags, it runs last, so it packages
+     what they just wrote.
 
 The `ffmpeg` binary is not needed, because this project only fetches video metadata. `yt-dlp`
 needs `ffmpeg` only to download or post-process media. If you extend the project to do that,
